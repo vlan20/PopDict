@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PopDict 词窗 - 划词翻译
 // @namespace    https://github.com/vlan20/popdict
-// @version      0.1.7
+// @version      0.1.8
 // @description  一款简洁轻量的网页划词翻译脚本，双击即译，支持有道词典、剑桥词典和谷歌翻译，适配Tampermonkey脚本管理器。
 // @author       vlan20
 // @license      MIT
@@ -45,13 +45,13 @@
     }, options);
 
     const panels = (filter = '') => document.querySelectorAll(`.translator-panel${filter}`);
-    // 窗口尺寸/滚动时需要重新约束的面板（排除拖动中与词表）
-    const floatingPanels = () => panels(':not(.dragging):not(.popdict-wordbook-panel)');
+    // 窗口尺寸/滚动时需要重新约束的面板（排除拖动中、关闭中与词表）
+    const floatingPanels = () => panels(':not(.dragging):not(.closing):not(.popdict-wordbook-panel)');
 
     // 配置项
     const CONFIG = {
         enableCambridge: false, // 暂停自动查询，保留模块和手动词典入口
-        fontSize: 17, // 基础字体大小（beta 整体增加 1px）
+        fontSize: 17, // 基础字体大小（整体增加 1px）
         sourceFontSize: 15, // 原文字体大小
         translationFontSize: 14, // 翻译结果字体大小
         selectionMinHoldMs: 120, // 拖选至少按住 120ms；0 关闭，双击不受影响
@@ -99,7 +99,7 @@
     const negativeCache = createExpiringCache(CONFIG.negativeCacheExpiration);
 
     class NoEntryError extends Error {
-        constructor() { super('词典确认无有效词条'); this.name = 'NoEntryError'; }
+        constructor() { super('词典没有收录，可点标题切换翻译器'); this.name = 'NoEntryError'; }
     }
 
     const dictionaryKey = text => text.trim().toLowerCase().replace(/’/g, "'").replace(/\s+/g, ' ');
@@ -114,6 +114,8 @@
     const audio = {
         context: null,
         source: null,
+        token: 0, // 只播放最后一次点击，避免先发后至的旧请求打断新发音
+        buffers: new Map(), // 已解码音频（插入序淘汰），重复点击不再联网
         async getContext() {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
             if (!AudioContextClass) throw new Error('当前浏览器不支持 Web Audio');
@@ -122,16 +124,22 @@
             return this.context;
         },
         async fetch(url) {
-            const response = await gmGet(url, {anonymous: true, responseType: 'arraybuffer'})
+            const response = await gmGet(url, {responseType: 'arraybuffer'})
                 .catch(error => { throw new Error(`音频请求失败: ${error.message}`); });
             if (!(response.response instanceof ArrayBuffer)) throw new Error('音频响应格式不正确');
             return response.response;
         },
         async play(url) {
+            const token = ++this.token;
             try {
                 const context = await this.getContext();
-                const data = await this.fetch(url);
-                const buffer = await context.decodeAudioData(data.slice(0));
+                let buffer = this.buffers.get(url);
+                if (!buffer) {
+                    buffer = await context.decodeAudioData(await this.fetch(url));
+                    this.buffers.set(url, buffer);
+                    if (this.buffers.size > 20) this.buffers.delete(this.buffers.keys().next().value);
+                }
+                if (token !== this.token) return;
 
                 if (this.source) {
                     try { this.source.stop(); } catch (_) {}
@@ -152,7 +160,12 @@
     };
 
     // 默认匿名；仅剑桥词条查询显式允许浏览器正常 Cookie，不读取或复制 Cookie。
-    const gmGet = (url, options = {}) => new Promise((resolve, reject) => {
+    // signal：可选 AbortSignal，中止时取消底层 GM 请求。默认 GET，options 可覆盖 method/data。
+    const gmGet = (url, {signal, ...options} = {}) => new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(new Error('请求已取消'));
+            return;
+        }
         const destination = new URL(url);
         if (destination.protocol !== 'https:' || destination.username || destination.password
             || !ALLOWED_HOSTS.includes(destination.hostname)) {
@@ -163,50 +176,61 @@
             reject(new Error('剑桥自动查询已关闭，请手动打开词典'));
             return;
         }
-        GM_xmlhttpRequest({
+        let onAbort = null;
+        const settle = (fn, value) => {
+            if (onAbort) signal.removeEventListener('abort', onAbort);
+            fn(value);
+        };
+        const request = GM_xmlhttpRequest({
             method: 'GET',
             url,
             anonymous: true,
             ...options,
             timeout: CONFIG.requestTimeout,
             onload: response => {
-                if (response.status >= 200 && response.status < 300) return resolve(response);
+                if (response.status >= 200 && response.status < 300) return settle(resolve, response);
                 const message = destination.hostname === 'dictionary.cambridge.org' && response.status === 403
                     ? '剑桥访问被拒绝（HTTP 403）。可点击 🔎 手动打开词典检查访问状态，或手动切换引擎；脚本不会自动重试。'
                     : `HTTP ${response.status}`;
-                reject(new Error(message));
+                settle(reject, new Error(message));
             },
-            onerror: () => reject(new Error('网络请求失败')),
-            ontimeout: () => reject(new Error('请求超时')),
-            onabort: () => reject(new Error('请求已取消'))
+            onerror: () => settle(reject, new Error('网络请求失败')),
+            ontimeout: () => settle(reject, new Error('请求超时')),
+            onabort: () => settle(reject, new Error('请求已取消'))
         });
+        if (signal) {
+            onAbort = () => {
+                try { request?.abort?.(); } catch (_) {}
+                settle(reject, new Error('请求已取消'));
+            };
+            signal.addEventListener('abort', onAbort, {once: true});
+        }
     });
 
     // 仅规范 Google 查询副本；选区 Range 与 bookmark 继续保留原文和偏移。
+    const PARAGRAPH_BREAK = /\n[ \t]*\n(?:[ \t]*\n)*/; // 空行（可含空白）即分段，查询副本与面板排版共用
     const normalizeGoogleText = text => text.replace(/\r\n?/g, '\n').trim()
-        .split(/\n[ \t]*\n(?:[ \t]*\n)*/)
+        .split(PARAGRAPH_BREAK)
         .map(paragraph => paragraph.replace(/[ \t\n]+/g, ' ').trim()).filter(Boolean).join('\n\n');
 
     // 翻译器统一规范查询与缓存键，面板和外链复用相同文本。
     // enabled() 为 false 时直接返回 disabledResult，且发生在缓存之前，不触发查询或高亮。
     const createTranslator = (name, translateFn, {dictionary = false, normalize = text => text,
         enabled = () => true, disabledResult = null} = {}) => {
+        // 词典按大小写不敏感的键缓存；Google 保留原文本作为键。
+        const resultKey = text => cacheKey(name, dictionary ? dictionaryKey(text) : text);
         const missingKey = text => cacheKey(name, dictionaryKey(text));
         const isMissing = text => dictionary && Boolean(negativeCache.get(missingKey(text)));
-        return {
-            name,
-            normalize,
-            isMissing: text => enabled() && isMissing(text),
-            translate: async text => {
-                if (!enabled()) return disabledResult;
-                text = normalize(text);
-                if (isMissing(text)) throw new NoEntryError();
-                const cached = translationCache.get(cacheKey(name, text));
-                if (cached) return cached;
+        // 同键请求共用一次网络请求；所有等待方都取消后才中止底层请求。
+        const inflight = new Map();
+        const request = (key, text) => {
+            const controller = new AbortController();
+            const entry = {waiters: 0, controller};
+            entry.promise = (async () => {
                 try {
-                    const result = await translateFn(text);
+                    const result = await translateFn(text, controller.signal);
                     if (!result?.html) throw new Error('翻译结果为空');
-                    translationCache.set(cacheKey(name, text), result);
+                    translationCache.set(key, result);
                     return result;
                 } catch (error) {
                     if (dictionary && error instanceof NoEntryError) {
@@ -214,7 +238,46 @@
                         throw error;
                     }
                     throw new Error(`${name}失败: ${error?.message || '请求失败'}`);
+                } finally {
+                    if (inflight.get(key) === entry) inflight.delete(key);
                 }
+            })();
+            inflight.set(key, entry);
+            return entry;
+        };
+        const wait = (key, entry, signal) => new Promise((resolve, reject) => {
+            let done = false;
+            const release = () => {
+                if (done) return false;
+                done = true;
+                signal?.removeEventListener('abort', onAbort);
+                entry.waiters--;
+                return true;
+            };
+            const onAbort = () => {
+                if (!release()) return;
+                if (entry.waiters <= 0) {
+                    if (inflight.get(key) === entry) inflight.delete(key);
+                    entry.controller.abort();
+                }
+                reject(new Error(`${name}失败: 请求已取消`));
+            };
+            entry.waiters++;
+            signal?.addEventListener('abort', onAbort, {once: true});
+            entry.promise.then(result => release() && resolve(result), error => release() && reject(error));
+        });
+        return {
+            name,
+            normalize,
+            translate: async (text, {signal} = {}) => {
+                if (!enabled()) return disabledResult;
+                text = normalize(text);
+                if (isMissing(text)) throw new NoEntryError();
+                const key = resultKey(text);
+                const cached = translationCache.get(key);
+                if (cached) return cached;
+                if (signal?.aborted) throw new Error(`${name}失败: 请求已取消`);
+                return wait(key, inflight.get(key) || request(key, text), signal);
             }
         };
     };
@@ -286,58 +349,62 @@
         }).join('');
     }
 
+    // 有道默认返回二三十本词典，只取英汉（ec）和网络释义（web_trans）。
+    const YOUDAO_DICTS = encodeURIComponent(JSON.stringify({count: 2, dicts: [['ec', 'web_trans']]}));
+
     // 翻译器配置
     const TRANSLATORS = {
-        google: createTranslator('谷歌翻译', async (text) => {
-            const response = await gmGet(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=${encodeURIComponent(text)}`);
+        google: createTranslator('谷歌翻译', async (text, signal) => {
+            // 原文放 POST 正文：GET 的 URL 超过约 16k 字符即 400/413，中文等非 ASCII 文本更早触发。
+            const response = await gmGet('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t', {
+                signal, method: 'POST', data: `q=${encodeURIComponent(text)}`,
+                headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'}
+            });
             const result = JSON.parse(response.responseText);
             if (!result?.[0]?.length) throw new Error('谷歌翻译返回的数据格式不正确');
             return { html: utils.escapeHtml(result[0].map(x => x[0]).join('')), highlightable: false };
         }, {normalize: normalizeGoogleText}),
 
-        youdao: createTranslator('有道词典', async (text) => {
+        youdao: createTranslator('有道词典', async (text, signal) => {
             const response = await gmGet(
-                `https://dict.youdao.com/jsonapi?xmlVersion=5.1&jsonversion=2&q=${encodeURIComponent(text)}`,
-                { headers: { 'Referer': 'https://dict.youdao.com' } }
+                `https://dict.youdao.com/jsonapi?xmlVersion=5.1&jsonversion=2&dicts=${YOUDAO_DICTS}&q=${encodeURIComponent(text)}`,
+                { headers: { 'Referer': 'https://dict.youdao.com' }, signal }
             );
 
             const result = JSON.parse(response.responseText);
-            if (result.error || (result.errorCode && String(result.errorCode) !== '0')) throw new Error('词典接口返回错误');
-            if (result.query && dictionaryKey(result.query) !== dictionaryKey(text)) throw new Error('词典返回的查询词不匹配');
+            if (!result.meta) throw new Error('词典接口返回错误');
             const wordInfo = result.ec?.word?.[0];
             const definitions = (wordInfo?.trs || []).flatMap(item => item.tr || [])
                 .flatMap(item => item.l?.i || []).filter(value => typeof value === 'string' && value.trim());
-            const headword = wordInfo?.['return-phrase']?.l?.i;
-            const exactEntry = !headword || (Array.isArray(headword) ? headword : [headword])
-                .some(value => dictionaryKey(value) === dictionaryKey(text));
-            if (Array.isArray(result.ec?.word) && !result.ec.word.length) throw new NoEntryError();
-            // 音标 + 发音按钮
-            const pronunciations = [['英', wordInfo?.ukphone, wordInfo?.ukspeech], ['美', wordInfo?.usphone, wordInfo?.usspeech]]
-                .filter(([, phone, speech]) => phone && speech)
-                .map(([type, phone, speech]) => createPronHtml(type, `/${phone}/`, `https://dict.youdao.com/dictvoice?audio=${speech}`));
-            let translation = pronunciations.length ? `<div class="phonetic-buttons">${pronunciations.join('')}</div>\n\n` : '';
-
-            // 获取翻译结果
             if (definitions.length) {
-                translation += definitions.map(utils.escapeHtml).join('; ');
-            } else if (result.fanyi) {
-                translation = utils.escapeHtml(result.fanyi.tran);
-            } else if (result.translation) {
-                translation = utils.escapeHtml(result.translation.join('\n'));
-            } else if (result.web_trans?.web_translation) {
-                translation = utils.escapeHtml(result.web_trans.web_translation
-                    .map(item => item.trans.map(t => t.value).join('; '))
-                    .join('\n'));
+                const headword = wordInfo['return-phrase']?.l?.i;
+                const exactEntry = !headword || (Array.isArray(headword) ? headword : [headword])
+                    .some(value => dictionaryKey(value) === dictionaryKey(text));
+                // 音标 + 发音按钮
+                const pronunciations = [['英', wordInfo.ukphone, wordInfo.ukspeech], ['美', wordInfo.usphone, wordInfo.usspeech]]
+                    .filter(([, phone, speech]) => phone && speech)
+                    .map(([type, phone, speech]) => createPronHtml(type, `/${phone}/`, `https://dict.youdao.com/dictvoice?audio=${speech}`));
+                return {
+                    html: (pronunciations.length ? `<div class="phonetic-buttons">${pronunciations.join('')}</div>\n\n` : '')
+                        + definitions.map(utils.escapeHtml).join('; '),
+                    highlightable: true, dictionaryEntry: exactEntry
+                };
             }
+            if (wordInfo) throw new Error('未取得有效释义，接口格式可能变化');
 
-            if (!translation) throw new Error('未找到翻译结果');
-            return {html: translation, highlightable: definitions.length > 0, dictionaryEntry: definitions.length > 0 && exactEntry};
+            // 词典未收录时用网络释义。@same 标出查询词本身，其余条目是相关词组，不能当作译文。
+            const web = (result.web_trans?.['web-translation'] || [])
+                .find(item => item['@same'] === 'true' || dictionaryKey(item.key || '') === dictionaryKey(text));
+            const meanings = (web?.trans || []).map(item => item.value).filter(Boolean);
+            if (!meanings.length) throw new NoEntryError();
+            return {html: utils.escapeHtml(`网络释义：${meanings.join('；')}`), highlightable: false};
         }, {dictionary: true}),
 
-        cambridge: createTranslator('剑桥词典', async (text) => {
+        cambridge: createTranslator('剑桥词典', async (text, signal) => {
             const response = await gmGet(
                 `https://dictionary.cambridge.org/search/english-chinese-simplified/direct/?q=${encodeURIComponent(text)}`,
                 {
+                    signal,
                     anonymous: false,
                     headers: {
                         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -360,7 +427,8 @@
             enabled: () => CONFIG.enableCambridge, // 暂停自动查询，保留模块和手动词典入口
             disabledResult: {
                 html: '<div>⚠ 当前暂不支持自动查询</div><button type="button" class="cambridge-open">🔎 在剑桥词典中打开</button>',
-                highlightable: false
+                highlightable: false,
+                disabled: true
             }
         })
     };
@@ -879,7 +947,7 @@
 
     const utils = {
         escapeMap: {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'},
-        escapeHtml: text => text.replace(/[&<>"']/g, c => utils.escapeMap[c]),
+        escapeHtml: text => String(text ?? '').replace(/[&<>"']/g, c => utils.escapeMap[c]),
         isDarkMode: () => GM_getValue('darkMode', false),
         toggleDarkMode() {
             const isDark = !this.isDarkMode();
@@ -956,6 +1024,10 @@
             utils.revivePanel(panel); // 释放关闭回调；不清空任何子组件。
             if (panel === hoverPanel) hoverPanel = null;
             if (panel === wordbookPanel) wordbookPanel = null;
+            // 高亮不再引用已移除的窗口，避免脱离文档的面板长期滞留内存。
+            const owned = highlightStore.get(panel.highlightRange);
+            if (owned?.ownerPanel === panel) owned.ownerPanel = null;
+            panel.abortController?.abort();
             panel.remove();
         },
         hidePanel(panel, force = false) {
@@ -966,6 +1038,7 @@
             };
             panel.closeState = {finish, timer: setTimeout(finish, CONFIG.animationDuration + 50)};
             panel.requestId = (panel.requestId || 0) + 1; // 关闭中的面板不再接收异步内容替换。
+            panel.abortController?.abort();
             panel.addEventListener('transitionend', finish);
             panel.classList.add('closing');
         },
@@ -987,7 +1060,7 @@
 
     const buildContentHTML = (text, html, translatorKey) => {
         // 输入已转义；空行分段，单换行按普通空白排版，不固定网页源码的断行。
-        const paragraphs = escaped => escaped.replace(/\r\n?/g, '\n').trim().split(/\n[ \t]*\n(?:[ \t]*\n)*/)
+        const paragraphs = escaped => escaped.replace(/\r\n?/g, '\n').trim().split(PARAGRAPH_BREAK)
             .filter(part => part.trim()).map(part => `<p>${part.trim()}</p>`).join('');
         const prose = translatorKey === 'google';
         const escaped = utils.escapeHtml(text);
@@ -1072,11 +1145,13 @@
         for (const range of highlightStore.keys()) {
             if (!isHighlightValid(range)) removeHighlight(range, false);
         }
+        // 大小写视为同词：按 dictionaryKey 合并，显示首次出现的写法。
         highlightStore.forEach((data, range) => {
             const text = data.text.trim();
             if (!text) return;
-            if (!groups.has(text)) groups.set(text, {text, ranges: []});
-            groups.get(text).ranges.push(range);
+            const key = dictionaryKey(text);
+            if (!groups.has(key)) groups.set(key, {key, text, ranges: []});
+            groups.get(key).ranges.push(range);
         });
         return Array.from(groups.values());
     }
@@ -1118,7 +1193,7 @@
         link.href = url;
         link.download = 'popdict-vocabulary.csv';
         link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 0);
+        setTimeout(() => URL.revokeObjectURL(url), 1000); // 立即回收在部分浏览器会中断下载
     }
 
     function focusWordbookHighlight(range) {
@@ -1179,16 +1254,16 @@
                 return;
             }
 
-            let index = wordbookCursor.get(group.text) ?? -1;
+            let index = wordbookCursor.get(group.key) ?? -1;
             if (e.target.closest('.wordbook-remove')) {
                 index = index >= 0 && index < group.ranges.length ? index : 0;
-                wordbookCursor.set(group.text, index - 1);
+                wordbookCursor.set(group.key, index - 1);
                 removeHighlight(group.ranges[index]);
                 return;
             }
 
             index = (index + 1) % group.ranges.length;
-            wordbookCursor.set(group.text, index);
+            wordbookCursor.set(group.key, index);
             focusWordbookHighlight(group.ranges[index]);
         });
     }
@@ -1229,11 +1304,18 @@
     function removeHighlight(range, refreshWordbook = true) {
         const data = highlightStore.get(range);
         if (!data) return;
+        // 悬浮窗通常就是 ownerPanel；须在清空其 highlightRange 前判定，否则窗口不会随高亮关闭。
+        const hovered = Boolean(hoverPanel) && hoverPanel.highlightRange === range;
         if (data.ownerPanel?.highlightRange === range) {
             data.ownerPanel.highlightRange = null;
             setHighlightButton(data.ownerPanel, false);
         }
-        if (hoverPanel?.highlightRange === range) hideHoverPanel();
+        if (hovered) {
+            // 指针仍在窗口内时，悬停逻辑会把关闭中的 hoverPanel 复活；先解除引用再淡出。
+            const panel = hoverPanel;
+            hideHoverPanel();
+            if (hoverPanel === panel) hoverPanel = null;
+        }
         wordHighlights?.delete(range);
         hoverHighlights?.delete(range);
         jumpHighlights?.delete(range);
@@ -1347,11 +1429,20 @@
 
     function highlightAtPoint(x, y, target) {
         if (!(target instanceof Element) || target.closest('.translator-panel, .popdict-wordbook-button')) return null;
-        for (const range of highlightStore.keys()) {
-            if (!isHighlightValid(range)) continue;
+        // 大词表优先使用浏览器命中测试。旧浏览器和 Shadow DOM 沿用范围检查。
+        let ranges = highlightStore.keys();
+        if (highlightStore.size > 16 && target.getRootNode() === document
+            && !target.shadowRoot && CSS.highlights?.get('popdict-words') === wordHighlights
+            && typeof CSS.highlights.highlightsFromPoint === 'function') {
+            const hit = CSS.highlights.highlightsFromPoint(x, y).find(item => item.highlight === wordHighlights);
+            if (!hit) return null;
+            ranges = hit.ranges;
+        }
+        for (const range of ranges) {
             const ancestor = range.commonAncestorContainer;
             const element = ancestor.nodeType === Node.TEXT_NODE ? ancestor.parentElement : ancestor;
-            if (element?.contains(target) && Array.from(range.getClientRects()).some(rect => utils.containsPoint(rect, x, y))) return range;
+            if (!element?.contains(target) || !isHighlightValid(range)) continue;
+            if (Array.from(range.getClientRects()).some(rect => utils.containsPoint(rect, x, y))) return range;
         }
         return null;
     }
@@ -1377,9 +1468,26 @@
         pendingRefine = null;
     }
 
+    // 面板内选字时临时禁止页面选中；记录 body 原有内联值，结束时原样还原。
+    let savedBodyUserSelect = null;
+    function lockBodySelection() {
+        const style = document.body.style;
+        if (!savedBodyUserSelect) {
+            savedBodyUserSelect = {value: style.getPropertyValue('user-select'), priority: style.getPropertyPriority('user-select')};
+        }
+        style.setProperty('user-select', 'none');
+    }
+    function restoreBodySelection() {
+        if (!savedBodyUserSelect) return;
+        const {value, priority} = savedBodyUserSelect;
+        savedBodyUserSelect = null;
+        if (value) document.body.style.setProperty('user-select', value, priority);
+        else document.body.style.removeProperty('user-select');
+    }
+
     function resetPanelSelection() {
         state.isSelectingInPanel = false;
-        document.body.style.userSelect = '';
+        restoreBodySelection();
         cancelSelection();
     }
 
@@ -1394,12 +1502,15 @@
 
         targetPanel.translationText = textToTranslate;
         const requestId = ++targetPanel.requestId;
+        // 同一面板发起新查询时，放弃上一次未完成的请求。
+        targetPanel.abortController?.abort();
+        const controller = targetPanel.abortController = new AbortController();
         const loadingTimer = setTimeout(() => {
             if (requestId === targetPanel.requestId) targetPanel.classList.add('loading');
         }, CONFIG.loadingDelay);
 
         try {
-            const result = await translator.translate(textToTranslate);
+            const result = await translator.translate(textToTranslate, {signal: controller.signal});
             if (requestId !== targetPanel.requestId || !targetPanel.isConnected) return null;
 
             const content = targetPanel.querySelector('.content');
@@ -1412,17 +1523,17 @@
                 setHighlightButton(targetPanel, false);
             }
 
-            if (result.highlightable) {
-                if (isHighlightValid(targetPanel.highlightRange)) {
-                    rememberHighlight(targetPanel.highlightRange, result, targetPanel);
-                } else if (targetPanel.selectionBookmark) {
-                    applyHighlight(targetPanel.selectionBookmark, result, targetPanel);
-                }
+            // 已高亮词切换翻译器后记住新翻译器与结果（含 Google），悬停和导出随之更新；暂停服务的占位提示不覆盖。
+            if (isHighlightValid(targetPanel.highlightRange)) {
+                if (!result.disabled) rememberHighlight(targetPanel.highlightRange, result, targetPanel);
+            } else if (result.highlightable && targetPanel.selectionBookmark) {
+                applyHighlight(targetPanel.selectionBookmark, result, targetPanel);
             }
 
             return result;
         } catch (error) {
-            console.error('翻译失败:', error);
+            if (controller.signal.aborted) return null; // 面板关闭或已有新查询，不报错
+            if (!(error instanceof NoEntryError)) console.error('翻译失败:', error);
             const content = targetPanel.querySelector('.content');
             if (requestId === targetPanel.requestId && targetPanel.isConnected && content) {
                 content.innerHTML = `<div class="error">${utils.escapeHtml(error?.message || '翻译失败，请稍后重试')}</div>`;
@@ -1432,6 +1543,7 @@
         } finally {
             clearTimeout(loadingTimer);
             if (requestId === targetPanel.requestId) targetPanel.classList.remove('loading');
+            if (targetPanel.abortController === controller) targetPanel.abortController = null;
         }
     }
 
@@ -1599,18 +1711,13 @@
     }
 
     const handleSelection = utils.debounce(async snapshot => {
-        if (!snapshot || !selectionIsCurrent(snapshot)) {
-            if (pendingRefine === snapshot) pendingRefine = null;
-            return;
-        }
-        const {translatorKey, bookmark, sourceHighlight} = snapshot;
-        if (TRANSLATORS[translatorKey].isMissing(bookmark.text)) {
-            if (pendingRefine === snapshot) pendingRefine = null;
-            return;
-        }
-        if (sourceHighlight && !(translatorKey === 'cambridge' && !CONFIG.enableCambridge)) return refineSelection(snapshot);
+        const {translatorKey, bookmark, sourceHighlight} = snapshot || {};
+        const usable = Boolean(snapshot) && selectionIsCurrent(snapshot);
+        if (usable && sourceHighlight && !(translatorKey === 'cambridge' && !CONFIG.enableCambridge)) return refineSelection(snapshot);
+        // 不走 refine 时释放锁，否则悬浮窗会一直被锁到下一次按下鼠标。
+        if (pendingRefine === snapshot) pendingRefine = null;
+        if (!usable) return;
         const rect = bookmark.range.getBoundingClientRect();
-
         if (!sourceHighlight) cleanupPanels();
         const targetPanel = createTranslatorPanel({translatorKey});
         targetPanel.selectionBookmark = bookmark;
@@ -1630,8 +1737,13 @@
                 sourceHighlight: highlightAtPoint(e.clientX, e.clientY, target)
             } : null;
             if (state.selectionGesture?.sourceHighlight) {
+                const {sourceHighlight, roots} = state.selectionGesture;
+                const data = highlightStore.get(sourceHighlight);
                 cancelHoverTimers();
-                utils.revivePanel(highlightStore.get(state.selectionGesture.sourceHighlight)?.ownerPanel);
+                utils.revivePanel(data?.ownerPanel);
+                // 在已选文字上按下再拖，浏览器会当成拖放；旧选区就在这个词内时先清掉，才能直接改选其中一部分。
+                const selected = e.detail === 1 && !e.shiftKey && readSelectionRange(roots)?.toString().trim();
+                if (selected && data?.text.includes(selected)) window.getSelection().removeAllRanges();
             }
             if (state.isSelectingInPanel) {
                 utils.stopEvent(e);
@@ -1643,8 +1755,7 @@
             const gesture = state.selectionGesture;
             state.selectionGesture = null;
             if (dragState) {
-                dragState.panel.classList.remove('dragging');
-                dragState = null;
+                endPanelDrag();
                 cancelSelection();
                 utils.stopEvent(e);
                 return;
@@ -1706,6 +1817,12 @@
         }
     }, {passive: false});
 
+    // 拖放链接、图片或已选文字时浏览器不再发 mouseup，须在此结束手势，否则悬停和页面选字会一直锁住。
+    on(document, 'dragstart', () => {
+        resetPanelSelection();
+        state.selectionGesture = null;
+    }, {capture: true, passive: true});
+
     // 共用命中与过渡入口，每帧最多测量一次文字矩形。
     let hoverFrame = null;
     let hoverPoint = null;
@@ -1725,10 +1842,6 @@
     });
 
     // 失效高亮在用户下次操作词表/选词时清理，不后台监听页面内容变化。
-
-    function refreshOpenDropdowns() {
-        panels().forEach(panel => panel.refreshDropdown?.());
-    }
 
     function setupTranslatorSwitch(targetPanel) {
         const titleWrapper = targetPanel.querySelector('.title-wrapper');
@@ -1796,7 +1909,7 @@
             const translatorKey = item.dataset.translator;
             if (e.target.closest('.set-default')) {
                 GM_setValue('defaultTranslator', translatorKey);
-                refreshOpenDropdowns();
+                panels().forEach(panel => panel.refreshDropdown?.());
                 return;
             }
 
@@ -1816,6 +1929,11 @@
         });
     }
 
+    function endPanelDrag() {
+        dragState?.panel.classList.remove('dragging');
+        dragState = null;
+    }
+
     function beginPanelDrag(e, targetPanel) {
         if (e.button !== 0 || !e.target.closest('.title-bar')) return;
         if (e.target.closest('.title-wrapper, .icon-button, .dropdown-menu')) return;
@@ -1823,12 +1941,8 @@
         const rect = targetPanel.getBoundingClientRect();
         dragState = {
             panel: targetPanel,
-            startX: e.clientX,
-            startY: e.clientY,
-            startLeft: rect.left + window.scrollX,
-            startTop: rect.top + window.scrollY,
-            scrollX: window.scrollX,
-            scrollY: window.scrollY
+            offsetX: e.clientX - rect.left,
+            offsetY: e.clientY - rect.top
         };
         targetPanel.manualPosition = true;
         targetPanel.classList.add('dragging');
@@ -1838,26 +1952,14 @@
     // 所有窗口共用一组文档级拖动监听器，避免新窗口覆盖旧窗口的监听器。
     on(document, 'mousemove', e => {
         if (!dragState) return;
-        const {panel, startX, startY, startLeft, startTop, scrollX, scrollY} = dragState;
-        if (!panel.isConnected) {
-            dragState = null;
-            return;
-        }
+        const {panel, offsetX, offsetY} = dragState;
+        if (!panel.isConnected) return endPanelDrag();
 
-        const desiredLeft = startLeft + e.clientX - startX + window.scrollX - scrollX;
-        const desiredTop = startTop + e.clientY - startY + window.scrollY - scrollY;
-        const minVisible = CONFIG.titleBarHeight;
-        const viewportLeft = window.scrollX;
-        const viewportTop = window.scrollY;
-
-        panel.style.left = `${Math.max(
-            viewportLeft - panel.offsetWidth + minVisible,
-            Math.min(viewportLeft + window.innerWidth - minVisible, desiredLeft)
-        )}px`;
-        panel.style.top = `${Math.max(
-            viewportTop,
-            Math.min(viewportTop + window.innerHeight - minVisible, desiredTop)
-        )}px`;
+        const edge = CONFIG.titleBarHeight;
+        const left = Math.max(edge - panel.offsetWidth, Math.min(window.innerWidth - edge, e.clientX - offsetX));
+        const top = Math.max(0, Math.min(window.innerHeight - edge, e.clientY - offsetY));
+        panel.style.left = (left + window.scrollX) + 'px';
+        panel.style.top = (top + window.scrollY) + 'px';
     });
 
     function setupPanelEvents(targetPanel) {
@@ -1877,6 +1979,7 @@
             cancelSelection();
             if (button.classList.contains('audio-button')) {
                 state.isSelectingInPanel = false;
+                restoreBodySelection();
                 if (button.dataset.url) audio.play(button.dataset.url);
             } else if (button.classList.contains('unhighlight-button')) {
                 removeHighlight(targetPanel.highlightRange);
@@ -1897,8 +2000,7 @@
                 hideHoverPanel();
                 panels().forEach(panel => utils.hidePanel(panel, true));
                 wordbookPanel = null;
-                dragState?.panel.classList.remove('dragging');
-                dragState = null;
+                endPanelDrag();
                 resetPanelSelection();
                 state.isRightClickPending = false;
                 state.selectionGesture = null;
@@ -1910,7 +2012,7 @@
             if (inContent && !e.target.closest('button, summary')) {
                 if (e.detail < 3) {
                     state.isSelectingInPanel = true;
-                    document.body.style.userSelect = 'none';
+                    lockBodySelection();
                     e.stopPropagation();
                 }
                 return;
@@ -1943,7 +2045,6 @@
         scrollTimer = setTimeout(() => {
             scrollTimer = null;
             floatingPanels().forEach(panel => {
-                if (!panel.isConnected || panel.classList.contains('closing') || panel.style.display === 'none') return;
                 const rect = panel.getBoundingClientRect();
                 const outside = rect.right < CONFIG.panelSpacing
                     || rect.left > window.innerWidth - CONFIG.panelSpacing
